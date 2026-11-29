@@ -1,10 +1,12 @@
 /**
- * Live maritime AIS feed — AISStream WebSocket (server-side) + simulated fallback.
+ * Live maritime AIS feed — AISStream WebSocket (server-side).
  */
 
 const WebSocket = require('ws');
-const path = require('path');
-const fs = require('fs');
+const { config } = require('./src/config/env');
+const { normalizeSourceRecord } = require('./src/core/source-registry');
+const { createSourceAdapter } = require('./src/core/source-adapter');
+const { createBatchQueue } = require('./src/core/batch-queue');
 
 const AIS_WS_URL = 'wss://stream.aisstream.io/v0/stream';
 const STALE_MS = 20 * 60 * 1000;
@@ -15,15 +17,6 @@ const MILITARY_NAME_RE =
   /\b(USS|USNS|HMS|HNoMS|HMAS|INS|ROKS|FS|TCG|CGC|RFS|HNLMS|ARA|BAP|KD|PKR|LÉ|ITS)\b|WARSHIP|PATROL\s*CRAFT|COAST\s*GUARD/i;
 
 const MILITARY_TYPE_CODES = new Set([35, 55, 58]);
-
-let shippingRoutes = [];
-try {
-  shippingRoutes = JSON.parse(
-    fs.readFileSync(path.join(__dirname, 'data', 'shipping-lanes.json'), 'utf8')
-  ).routes;
-} catch {
-  shippingRoutes = [];
-}
 
 function knotsToMs(kn) {
   const n = Number(kn);
@@ -57,6 +50,10 @@ function parseAisMessage(raw, log) {
   const type = raw.MessageType;
   const msg = raw.Message?.[type] || raw.Message || {};
   const now = Date.now();
+  const timestamp = meta.TimeStamp || meta.timestamp || msg.Timestamp || null;
+  const observedAt = typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp))
+    ? new Date(timestamp).toISOString()
+    : null;
 
   if (type === 'PositionReport' || type === 'StandardClassBPositionReport' || type === 'ExtendedClassBPositionReport') {
     const lat = meta.latitude ?? msg.Latitude ?? msg.latitude;
@@ -74,6 +71,7 @@ function parseAisMessage(raw, log) {
         name: (meta.ShipName || meta.shipName || `MMSI ${mmsi}`).trim(),
         lat: Number(lat),
         lon: Number(lon),
+        observedAt,
         cog: Number(cog) || 0,
         sog: Number(sog) || 0,
         velocity: knotsToMs(sog),
@@ -101,47 +99,11 @@ function parseAisMessage(raw, log) {
   return null;
 }
 
-function createSimulatedFleet(routes, count = 280) {
-  const vessels = [];
-  if (!routes.length) return vessels;
-
-  for (let i = 0; i < count; i++) {
-    const route = routes[i % routes.length];
-    const coords = route.coordinates;
-    const t = Math.random();
-    const seg = Math.floor(t * (coords.length - 1));
-    const frac = t * (coords.length - 1) - seg;
-    const a = coords[seg];
-    const b = coords[Math.min(seg + 1, coords.length - 1)];
-    const lat = a[0] + (b[0] - a[0]) * frac + (Math.random() - 0.5) * 0.15;
-    const lon = a[1] + (b[1] - a[1]) * frac + (Math.random() - 0.5) * 0.15;
-    const cog = (Math.atan2(b[1] - a[1], b[0] - a[0]) * 180) / Math.PI;
-    const isMilitary = Math.random() < 0.06;
-    const sog = isMilitary ? 18 + Math.random() * 12 : 8 + Math.random() * 14;
-
-    vessels.push({
-      id: `sim-${route.id}-${i}`,
-      mmsi: String(200000000 + i),
-      name: isMilitary
-        ? `PATROL-${String.fromCharCode(65 + (i % 26))}${100 + i}`
-        : `MV ${route.name.split(' ')[0].toUpperCase()} ${1000 + i}`,
-      lat,
-      lon,
-      cog,
-      sog,
-      velocity: knotsToMs(sog),
-      heading: cog,
-      isMilitary,
-      shipType: isMilitary ? 35 : 70,
-      routeId: route.id,
-      updatedAt: Date.now(),
-      source: 'simulated',
-    });
-  }
-  return vessels;
-}
-
-function createMaritimeFeed({ log = console.log }) {
+function createMaritimeFeed({
+  log = console.log,
+  apiKey = config.aisStreamApiKey,
+  observationStore = null,
+} = {}) {
   const vessels = new Map();
   const staticByMmsi = new Map();
 
@@ -152,14 +114,51 @@ function createMaritimeFeed({ log = console.log }) {
     timestamp: 0,
     mode: 'initializing',
     connected: false,
+    upstreamConnected: false,
     lastError: null,
+    sourceStatus: null,
   };
 
   let ws = null;
+  let stopped = false;
+  let reconnectAttempts = 0;
   let reconnectTimer = null;
-  let simTimer = null;
   let pruneTimer = null;
-  const apiKey = process.env.AISSTREAM_API_KEY || '';
+  let stateTimer = null;
+  const adapter = createSourceAdapter({
+    id: 'aisstream',
+    fetch: async () => {
+      if (!state.upstreamConnected) throw new Error('AISStream is not connected');
+      return Array.from(vessels.values());
+    },
+    normalize: (record) => normalizeSourceRecord('aisstream', record),
+    maxRetries: 0,
+  });
+
+  function persistSourceStatus() {
+    if (!observationStore) return Promise.resolve();
+    return observationStore.setSourceStatus({
+      ...adapter.getStatus(),
+      provider: 'AISStream',
+    });
+  }
+
+  const observationQueue = observationStore ? createBatchQueue({
+    batchSize: config.ingestionBatchSize,
+    flushIntervalMs: 1000,
+    write: (events) => observationStore.persistNormalizedBatch({
+      events,
+      observations: events,
+    }),
+    onError: (error) => {
+      adapter.setStatus('degraded', error);
+      state.lastError = `Observation storage failed: ${error.message}`;
+      log(state.lastError, 'MARITIME');
+      persistSourceStatus().catch((statusError) => {
+        log(`Unable to persist AISStream health: ${statusError.message}`, 'MARITIME');
+      });
+    },
+  }) : null;
 
   function rebuildState() {
     const now = Date.now();
@@ -192,12 +191,14 @@ function createMaritimeFeed({ log = console.log }) {
       timestamp: now,
       mode: state.mode,
       connected: state.connected,
+      upstreamConnected: state.upstreamConnected,
       lastError: state.lastError,
+      sourceStatus: adapter.getStatus(),
     };
     return state;
   }
 
-  function ingestParsed(parsed) {
+  async function ingestParsed(parsed) {
     if (!parsed) return;
     if (parsed.kind === 'static') {
       staticByMmsi.set(parsed.mmsi, { ...staticByMmsi.get(parsed.mmsi), ...parsed.static });
@@ -213,6 +214,8 @@ function createMaritimeFeed({ log = console.log }) {
       );
       if (st.name) parsed.vessel.name = st.name;
       upsertVessel(vessels, parsed.vessel);
+      const event = adapter.normalize(parsed.vessel);
+      if (observationQueue) await observationQueue.enqueue(event);
     }
   }
 
@@ -220,6 +223,7 @@ function createMaritimeFeed({ log = console.log }) {
     state.mode = 'aisstream';
 
     const openSocket = () => {
+      if (stopped) return;
       if (ws) {
         try {
           ws.terminate();
@@ -231,8 +235,15 @@ function createMaritimeFeed({ log = console.log }) {
       ws = new WebSocket(AIS_WS_URL);
 
       ws.on('open', () => {
+        reconnectAttempts = 0;
         state.connected = true;
+        state.upstreamConnected = true;
         state.lastError = null;
+        adapter.setStatus('healthy');
+        persistSourceStatus().catch((error) => {
+          adapter.setStatus('degraded', error);
+          log(`Unable to persist AISStream health: ${error.message}`, 'MARITIME');
+        });
         log('AISStream WebSocket connected', 'MARITIME');
         const sub = {
           APIKey: apiKey,
@@ -248,82 +259,86 @@ function createMaritimeFeed({ log = console.log }) {
       });
 
       ws.on('message', (buf) => {
+        let parsed;
         try {
           const raw = JSON.parse(buf.toString());
-          ingestParsed(parseAisMessage(raw, log));
-        } catch {
-          /* skip malformed */
+          parsed = parseAisMessage(raw, log);
+        } catch (error) {
+          log(`Invalid AISStream message: ${error.message}`, 'MARITIME');
+          return;
         }
+        ingestParsed(parsed).catch((error) => {
+          adapter.setStatus('degraded', error);
+          state.lastError = error.message;
+          log(`Unable to ingest AISStream message: ${error.message}`, 'MARITIME');
+        });
       });
 
       ws.on('close', () => {
         state.connected = false;
-        log('AISStream disconnected — reconnecting in 8s', 'MARITIME');
-        reconnectTimer = setTimeout(openSocket, 8000);
+        state.upstreamConnected = false;
+        const status = adapter.getStatus().lastSuccessAt === null ? 'unavailable' : 'degraded';
+        adapter.setStatus(status, 'AISStream disconnected');
+        persistSourceStatus().catch((error) => {
+          log(`Unable to persist AISStream health: ${error.message}`, 'MARITIME');
+        });
+        if (stopped) return;
+        reconnectAttempts++;
+        const delay = Math.min(1000 * (2 ** (reconnectAttempts - 1)), 60000);
+        log(`AISStream disconnected; reconnecting in ${delay}ms`, 'MARITIME');
+        reconnectTimer = setTimeout(openSocket, delay);
       });
 
       ws.on('error', (err) => {
         state.lastError = err.message;
+        adapter.setStatus('degraded', err);
         log(`AISStream error: ${err.message}`, 'MARITIME');
+        persistSourceStatus().catch((statusError) => {
+          log(`Unable to persist AISStream health: ${statusError.message}`, 'MARITIME');
+        });
       });
     };
 
     openSocket();
   }
 
-  function startSimulation() {
-    state.mode = 'simulated';
-    state.connected = true;
-    log('AISSTREAM_API_KEY not set — running simulated maritime traffic on shipping lanes', 'MARITIME');
-
-    const seed = createSimulatedFleet(shippingRoutes, 320);
-    seed.forEach((v) => vessels.set(v.id, v));
-    rebuildState();
-
-    simTimer = setInterval(() => {
-      for (const v of vessels.values()) {
-        const route = shippingRoutes.find((r) => r.id === v.routeId) || shippingRoutes[0];
-        if (!route) continue;
-        const rad = CesiumSafeCog(v.cog);
-        const distNm = (v.sog || 10) / 360;
-        v.lat += (distNm / 60) * Math.cos(rad) + (Math.random() - 0.5) * 0.002;
-        v.lon += ((distNm / 60) * Math.sin(rad)) / Math.cos((v.lat * Math.PI) / 180);
-        v.updatedAt = Date.now();
-        if (Math.random() < 0.01) v.cog = (v.cog + (Math.random() - 0.5) * 20 + 360) % 360;
-      }
-      rebuildState();
-    }, 4000);
-  }
-
-  function CesiumSafeCog(deg) {
-    return (Number(deg) * Math.PI) / 180;
-  }
-
   function start() {
-    if (apiKey) connectAisStream();
-    else startSimulation();
+    if (!apiKey) {
+      state.mode = 'unavailable';
+      state.lastError = 'AISSTREAM_API_KEY is not configured';
+      adapter.setStatus('unavailable', state.lastError);
+      persistSourceStatus().catch((error) => {
+        log(`Unable to persist AISStream health: ${error.message}`, 'MARITIME');
+      });
+      log('AISSTREAM_API_KEY is not configured; no vessel data was loaded.', 'MARITIME');
+      return;
+    }
+
+    connectAisStream();
     pruneTimer = setInterval(() => rebuildState(), 30000);
-    setInterval(() => rebuildState(), 2000);
+    stateTimer = setInterval(() => rebuildState(), 2000);
   }
 
   function stop() {
+    stopped = true;
     clearTimeout(reconnectTimer);
-    clearInterval(simTimer);
     clearInterval(pruneTimer);
+    clearInterval(stateTimer);
     if (ws) ws.terminate();
+    if (observationQueue) {
+      observationQueue.close().catch((error) => {
+        log(`Unable to flush AISStream observations: ${error.message}`, 'MARITIME');
+      });
+    }
   }
 
   function getState() {
     return rebuildState();
   }
 
-  function getShippingRoutes() {
-    return shippingRoutes;
-  }
-
   start();
 
-  return { getState, getShippingRoutes, stop };
+  return { getState, stop };
 }
 
-module.exports = { createMaritimeFeed, getShippingRoutes: () => shippingRoutes };
+module.exports = { createMaritimeFeed };

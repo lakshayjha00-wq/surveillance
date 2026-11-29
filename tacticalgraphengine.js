@@ -1,4 +1,5 @@
 // TacticalGraphEngine.js
+const crypto = require('crypto');
 const { db } = require('./satellite-db');
 const { persistAlert } = require('./lib/alert-workflow');
 
@@ -158,6 +159,14 @@ function escapeGraphText(value) {
   })[char]);
 }
 
+function describeLocationPrecision(precision) {
+  if (precision === 'ZONE_CENTROID_KEYWORD_MATCH') {
+    return 'Approximate zone centroid inferred from keyword match; not an observed event coordinate';
+  }
+  if (precision === 'EVENT_COORDINATE') return 'Source-provided event coordinates';
+  return precision || 'Location precision not reported';
+}
+
 /**
  * Extracts the current Knowledge Graph state for a specific zone
  * Connects source-attributed news, natural events, traffic, and conflict reports.
@@ -165,6 +174,30 @@ function escapeGraphText(value) {
 async function extractKnowledgeGraph(zoneId) {
   const nodes = [];
   const edges = [];
+  const evidenceByUrl = new Map();
+
+  function addEvidenceLink(record) {
+    if (!record.source_url) return;
+    let evidenceId = evidenceByUrl.get(record.source_url);
+    if (!evidenceId) {
+      evidenceId = `EVIDENCE-${crypto.createHash('sha256').update(record.source_url).digest('hex').slice(0, 20)}`;
+      evidenceByUrl.set(record.source_url, evidenceId);
+      nodes.push({
+        id: evidenceId,
+        label: `SOURCE: ${record.source || 'Evidence'}`,
+        group: 'evidence',
+        evidence_url: record.source_url,
+        title: `Publisher: ${escapeGraphText(record.source || 'Unspecified')}\nEvidence URL: ${escapeGraphText(record.source_url)}`,
+      });
+    }
+    edges.push({
+      from: record.id,
+      to: evidenceId,
+      label: 'supported by',
+      relation_type: 'evidence',
+      evidence_url: record.source_url,
+    });
+  }
   
   // Central Event Node (The Zone itself or a Tactical Alert)
   nodes.push({ id: `ZONE-${zoneId}`, label: `Crisis Zone\n${zoneId}`, group: 'zone', value: 20 });
@@ -177,13 +210,23 @@ async function extractKnowledgeGraph(zoneId) {
   
   // Add News Nodes
   news.forEach(n => {
+    const locationDescription = describeLocationPrecision(n.location_precision);
     nodes.push({
       id: n.id,
-      label: `NEWS: ${n.headline.substring(0, 20)}...`,
+      label: `NEWS (APPROX.): ${n.headline.substring(0, 20)}...`,
       group: 'news',
-      title: `${escapeGraphText(n.headline)}\nSource: ${escapeGraphText(n.source)}\nLocation: ${escapeGraphText(n.location_precision)}\n${escapeGraphText(n.source_url)}`,
+      location_precision: n.location_precision,
+      coordinate_is_approximate: n.location_precision === 'ZONE_CENTROID_KEYWORD_MATCH',
+      evidence_url: n.source_url,
+      title: `${escapeGraphText(n.headline)}\nSource: ${escapeGraphText(n.source)}\nLocation: ${escapeGraphText(locationDescription)}\n${escapeGraphText(n.source_url)}`,
     });
-    edges.push({ from: n.id, to: `ZONE-${zoneId}`, label: 'reports on' });
+    edges.push({
+      from: n.id,
+      to: `ZONE-${zoneId}`,
+      label: 'keyword-associated with (approximate area)',
+      relation_type: 'topic_association',
+    });
+    addEvidenceLink(n);
   });
   
   // Add geolocated natural hazards
@@ -193,9 +236,13 @@ async function extractKnowledgeGraph(zoneId) {
       id: w.id,
       label: `EVENT: ${eventName.substring(0, 24)}`,
       group: 'weather',
-      title: `${escapeGraphText(eventName)}\nCategory: ${escapeGraphText(w.event_category || 'Unspecified')}\nSource: ${escapeGraphText(w.source)}\n${escapeGraphText(w.source_url)}`,
+      location_precision: w.location_precision,
+      coordinate_is_approximate: false,
+      evidence_url: w.source_url,
+      title: `${escapeGraphText(eventName)}\nCategory: ${escapeGraphText(w.event_category || 'Unspecified')}\nLocation: ${escapeGraphText(describeLocationPrecision(w.location_precision))}\nSource: ${escapeGraphText(w.source)}\n${escapeGraphText(w.source_url)}`,
     });
-    edges.push({ from: w.id, to: `ZONE-${zoneId}`, label: 'affects' });
+    edges.push({ from: w.id, to: `ZONE-${zoneId}`, label: 'source coordinates within zone', relation_type: 'located_near' });
+    addEvidenceLink(w);
   });
   
   // Add source-backed traffic observations when a provider is configured.
@@ -204,23 +251,41 @@ async function extractKnowledgeGraph(zoneId) {
       id: t.id,
       label: `TRAFFIC: ${t.status}\n${t.road_name}`,
       group: 'traffic',
+      location_precision: t.location_precision,
+      evidence_url: t.source_url,
       title: `Source: ${escapeGraphText(t.source)}\n${escapeGraphText(t.source_url)}`,
     });
-    edges.push({ from: t.id, to: `ZONE-${zoneId}`, label: 'impacts' });
+    edges.push({ from: t.id, to: `ZONE-${zoneId}`, label: 'impacts', relation_type: 'impact' });
+    addEvidenceLink(t);
   });
   
   // Add reported events without inferring uncalibrated risk from headlines.
   conflict.forEach(c => {
+    const locationDescription = describeLocationPrecision(c.location_precision);
     nodes.push({
       id: c.id,
-      label: `EVENT: ${c.assessment_summary.substring(0, 24)}`,
+      label: `EVENT (APPROX.): ${c.assessment_summary.substring(0, 24)}`,
       group: 'intel',
-      title: `${escapeGraphText(c.assessment_summary)}\nAssessment: ${escapeGraphText(c.risk_level)}\nSource: ${escapeGraphText(c.source)}\nLocation: ${escapeGraphText(c.location_precision)}\n${escapeGraphText(c.source_url)}`,
+      location_precision: c.location_precision,
+      coordinate_is_approximate: c.location_precision === 'ZONE_CENTROID_KEYWORD_MATCH',
+      evidence_url: c.source_url,
+      title: `${escapeGraphText(c.assessment_summary)}\nAssessment: ${escapeGraphText(c.risk_level)}\nSource: ${escapeGraphText(c.source)}\nLocation: ${escapeGraphText(locationDescription)}\n${escapeGraphText(c.source_url)}`,
     });
-    edges.push({ from: c.id, to: `ZONE-${zoneId}`, label: 'assesses' });
+    edges.push({
+      from: c.id,
+      to: `ZONE-${zoneId}`,
+      label: 'keyword-associated with (approximate area)',
+      relation_type: 'topic_association',
+    });
+    addEvidenceLink(c);
   });
 
   return { nodes, edges };
 }
 
-module.exports = { initIntelSchema, evaluateEntityCrossCorrelation, extractKnowledgeGraph };
+module.exports = {
+  initIntelSchema,
+  evaluateEntityCrossCorrelation,
+  extractKnowledgeGraph,
+  describeLocationPrecision,
+};

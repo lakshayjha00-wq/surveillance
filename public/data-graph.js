@@ -39,6 +39,18 @@ const groups = {
         font: { color: '#ffffff', size: 14, bold: true },
         borderWidth: 3,
         shadow: { enabled: true, color: 'rgba(255,0,0,0.5)', size: 10 }
+    },
+    evidence: {
+        shape: 'database',
+        color: { background: '#14532d', border: '#4ade80' },
+        font: { color: '#f0fdf4', size: 11 },
+        borderWidth: 1
+    },
+    entity: {
+        shape: 'ellipse',
+        color: { background: '#312e81', border: '#a5b4fc' },
+        font: { color: '#eef2ff', size: 12 },
+        borderWidth: 1
     }
 };
 
@@ -68,9 +80,16 @@ window.openKnowledgeGraph = async function(zoneId, zoneName, event) {
         
         container.innerHTML = ''; // clear loading
 
-        const visNodes = new vis.DataSet(data.nodes);
-        const visEdges = new vis.DataSet(data.edges.map(e => ({
+        const visNodes = new vis.DataSet((data.nodes || []).map((node) => ({
+            ...node,
+            group: groups[node.group] ? node.group : 'entity',
+        })));
+        const visEdges = new vis.DataSet((data.edges || []).map(e => ({
             ...e,
+            from: e.from || e.source_id,
+            to: e.to || e.target_id,
+            label: e.label || e.relation_type || 'related to',
+            title: e.evidence_url || e.title,
             font: { align: 'middle', color: '#94a3b8', size: 10 },
             arrows: 'to',
             color: { color: '#475569', highlight: '#94a3b8' }

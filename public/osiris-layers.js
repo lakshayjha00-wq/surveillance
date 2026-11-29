@@ -120,7 +120,7 @@
             <b style="color: #4fc3f7;">${cam.name}</b><br/>
             Location: ${cam.city || 'Unknown'}, ${cam.country || 'Unknown'}<br/>
             Source: ${cam.source || 'Unknown'}<br/>
-            Type: ${isVideo ? 'Live Video' : 'Snapshot'}<br/>
+            Type: ${isVideo ? 'Video feed' : 'Snapshot feed'}<br/>
             ${cam.feed_url && !isVideo ? `<img src="${cam.feed_url}" style="width:100%; max-width:280px; margin-top:8px; border-radius:4px; border:1px solid #38bdf8;" onerror="this.style.display='none'"/>` : ''}
           </div>
         `
@@ -331,7 +331,7 @@
 
     if (name) name.textContent = cam.name || 'SURVEILLANCE OPTIC';
     if (meta) meta.textContent = `${cam.city || ''}${cam.city && cam.country ? ', ' : ''}${cam.country || ''} · ${cam.source || ''}`;
-    if (ts) ts.textContent = new Date().toUTCString();
+    if (ts) ts.textContent = 'Capture timestamp unavailable';
     if (src) src.textContent = `CAM ${(cctvModalIndex + 1).toString().padStart(2, '0')} · ${(cam.stream_type || 'FEED').toUpperCase()}`;
     if (counter) counter.textContent = `CAM ${cctvModalIndex + 1} / ${cctvModalCamList.length}`;
 
@@ -384,8 +384,7 @@
     } else if ((type === 'jpg' || type === 'png' || type === 'mjpg') && url) {
       // Still / snapshot feed
       const img = document.createElement('img');
-      // If it's a data: URI or SVG raster, display directly; for real HTTP feeds add cache-bust
-      img.src = url.startsWith('data:') ? url : `${url}${url.includes('?') ? '&' : '?'}t=${Date.now()}`;
+      img.src = `${url}${url.includes('?') ? '&' : '?'}t=${Date.now()}`;
       img.alt = cam.name;
       img.style.cssText = 'max-width:100%;max-height:100%;object-fit:contain;position:absolute;inset:0;margin:auto;';
       img.onerror = () => { inner.innerHTML = '<div style="color:#ef4444;font-family:monospace;font-size:13px;">⚠ FEED OFFLINE — CONNECTION REFUSED</div>'; };
@@ -394,7 +393,7 @@
       // Auto-refresh snapshots every 8s
       inner._refreshTimer = setInterval(() => {
         if (document.getElementById('cctvModal')?.style.display !== 'none') {
-          img.src = url.startsWith('data:') ? url : `${url}${url.includes('?') ? '&' : '?'}t=${Date.now()}`;
+          img.src = `${url}${url.includes('?') ? '&' : '?'}t=${Date.now()}`;
         } else {
           clearInterval(inner._refreshTimer);
         }
@@ -446,14 +445,6 @@
       if (e.key === 'ArrowRight') document.getElementById('cctvModalNext')?.click();
       if (e.key === 'ArrowLeft') document.getElementById('cctvModalPrev')?.click();
     });
-    // Update timestamp every second while modal is open
-    setInterval(() => {
-      const modal = document.getElementById('cctvModal');
-      const ts = document.getElementById('cctvTimestamp');
-      if (modal && modal.style.display !== 'none' && ts) {
-        ts.textContent = new Date().toUTCString();
-      }
-    }, 1000);
   }
 
   function renderCCTVPanel() {
@@ -466,13 +457,13 @@
     const stills = cameras.filter(c => c.stream_type === 'jpg');
     const displayList = cameras.slice(0, 80);
 
-    let html = `<div class="intel-stat">${cameras.length} active feeds (${videos.length} live video, ${stills.length} snapshots) · Click to view</div>`;
+    let html = `<div class="intel-stat">${cameras.length} camera entries (${videos.length} video feeds, ${stills.length} snapshot feeds) · Click to view</div>`;
     
     displayList.forEach((cam, i) => {
       const isVideo = cam.stream_type === 'hls' || cam.stream_type === 'iframe' || cam.stream_url;
-      const typeBadge = isVideo 
-        ? '<span class="intel-badge" style="background:#0284c7;color:white;">▶ LIVE</span>' 
-        : '<span class="intel-badge" style="background:#475569;color:white;">📷 CAM</span>';
+      const typeBadge = isVideo
+        ? '<span class="intel-badge" style="background:#0284c7;color:white;">VIDEO FEED</span>'
+        : '<span class="intel-badge" style="background:#475569;color:white;">SNAPSHOT</span>';
       
       html += `
         <article class="intel-card" style="border-left: 3px solid ${isVideo ? '#0ea5e9' : '#94a3b8'}; cursor:pointer;" data-camidx="${i}" data-lat="${cam.lat}" data-lon="${cam.lng}">

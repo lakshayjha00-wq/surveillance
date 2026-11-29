@@ -1,5 +1,5 @@
 /**
- * Live maritime layer — vessels (AIS) + major shipping lane polylines.
+ * Live maritime layer — vessels from AIS.
  */
 (function () {
   'use strict';
@@ -8,9 +8,7 @@
   const SCALE = new Cesium.NearFarScalar(5e3, 1.5, 8e6, 0.45);
 
   let vesselBillboards = null;
-  let routesDataSource = null;
   let pollTimer = null;
-  let routesLoaded = false;
 
   const vesselsById = {};
   const vesselMarkers = {};
@@ -72,49 +70,7 @@
       vesselBillboards = viewer.scene.primitives.add(new Cesium.BillboardCollection());
       vesselBillboards.show = false;
     }
-    if (!routesDataSource) {
-      routesDataSource = new Cesium.CustomDataSource('shipping-lanes');
-      viewer.dataSources.add(routesDataSource);
-      routesDataSource.show = false;
-    }
     return viewer;
-  }
-
-  async function loadShippingRoutes() {
-    if (routesLoaded) return;
-    const viewer = ensureLayers();
-    if (!viewer || !routesDataSource) return;
-
-    try {
-      const res = await fetch('/api/shipping-routes');
-      const data = await res.json();
-      routesDataSource.entities.removeAll();
-
-      (data.routes || []).forEach((route) => {
-        const positions = [];
-        route.coordinates.forEach((c) => {
-          positions.push(Cesium.Cartesian3.fromDegrees(c[1], c[0], 0));
-        });
-        routesDataSource.entities.add({
-          id: route.id,
-          name: route.name,
-          polyline: {
-            positions,
-            width: 3,
-            material: new Cesium.PolylineGlowMaterialProperty({
-              glowPower: 0.15,
-              color: Cesium.Color.fromCssColorString(route.color || '#38bdf8').withAlpha(0.85),
-            }),
-            clampToGround: true,
-          },
-          description: `<b>${route.name}</b><br/>Major commercial shipping lane`,
-        });
-      });
-      routesLoaded = true;
-      viewer.scene.requestRender();
-    } catch (err) {
-      console.warn('[MARITIME] Routes load failed:', err.message);
-    }
   }
 
   function recordHistory(v) {
@@ -211,7 +167,8 @@
       const list = data.vessels || [];
       const status = document.getElementById('maritimeFeedStatus');
       if (status) {
-        status.textContent = `${list.length} (${data.military || 0} mil) · ${data.mode || ''}`;
+        const upstreamStatus = data.upstreamConnected ? 'AIS upstream connected' : 'AIS upstream offline';
+        status.textContent = `${list.length} (${data.military || 0} mil) · ${data.mode || ''} · ${upstreamStatus}`;
       }
       const countBadge = document.getElementById('vesselsCount');
       if (countBadge) countBadge.textContent = list.length;
@@ -263,17 +220,8 @@
     if (opts) opts.style.display = on ? 'flex' : 'none';
 
     if (vesselBillboards) vesselBillboards.show = on;
-    const routesToggle = document.getElementById('toggleShippingRoutes');
-    if (routesDataSource) {
-      routesDataSource.show = on && routesToggle?.checked !== false;
-    }
 
     if (on) {
-      loadShippingRoutes().then(() => {
-        if (routesDataSource) {
-          routesDataSource.show = routesToggle?.checked !== false;
-        }
-      });
       refreshVessels();
       pollTimer = setInterval(refreshVessels, POLL_MS);
     } else {
@@ -287,10 +235,6 @@
   function initUi() {
     document.getElementById('toggleMaritime')?.addEventListener('change', (e) => {
       setMaritimeEnabled(e.target.checked);
-    });
-    document.getElementById('toggleShippingRoutes')?.addEventListener('change', (e) => {
-      if (routesDataSource) routesDataSource.show = e.target.checked;
-      getViewer()?.scene.requestRender();
     });
     document.getElementById('vesselPopupClose')?.addEventListener('click', clearVesselSelection);
   }

@@ -1,15 +1,13 @@
 /**
- * OpenStreetMap road geometry viewer with local-only traffic action demos.
+ * OpenStreetMap road geometry viewer; live traffic data is not provided.
  */
 (function () {
   'use strict';
 
   let viewer = null;
   let trafficDataSource = null;
-  let vehicleDataSource = null;
   let isEnabled = false;
   let updateTimer = null;
-  let clockListener = null;
   let cameraListener = null;
 
   // Active state parameters
@@ -17,17 +15,6 @@
     roads: [],
     lastError: null,
     selectedRoadId: null,
-    optimizingSignals: false,
-    signalTimer: null,
-    patrolActive: false,
-    patrolEntity: null,
-    patrolRoadId: null,
-    patrolProgress: 0,
-    reroutingActive: false,
-    detourEntity: null,
-    reroutedRoadId: null,
-    gridlockActive: false,
-    gridlockTimer: null,
     lastBbox: null
   };
 
@@ -39,36 +26,6 @@
       '"': '&quot;',
       "'": '&#39;',
     })[char]);
-  }
-
-  // Helper for computing distance along segments
-  function getPathLength(points) {
-    let d = 0;
-    for (let i = 0; i < points.length - 1; i++) {
-      const p1 = points[i];
-      const p2 = points[i+1];
-      d += Math.hypot(p2.lat - p1.lat, p2.lon - p1.lon);
-    }
-    return d || 0.001;
-  }
-
-  // Interpolation along a multi-segment line
-  function interpolatePosition(points, progress) {
-    if (!points || points.length === 0) return null;
-    if (points.length === 1) return points[0];
-
-    const numSegments = points.length - 1;
-    const rawIndex = progress * numSegments;
-    const segmentIndex = Math.min(Math.floor(rawIndex), numSegments - 1);
-    const segmentProgress = rawIndex - segmentIndex;
-
-    const p1 = points[segmentIndex];
-    const p2 = points[segmentIndex + 1];
-
-    const lat = p1.lat + (p2.lat - p1.lat) * segmentProgress;
-    const lon = p1.lon + (p2.lon - p1.lon) * segmentProgress;
-
-    return { lat, lon };
   }
 
   // Get current camera altitude in meters
@@ -96,9 +53,7 @@
     if (!viewer && window.viewer) {
       viewer = window.viewer;
       trafficDataSource = new Cesium.CustomDataSource('street-traffic');
-      vehicleDataSource = new Cesium.CustomDataSource('traffic-vehicles');
       viewer.dataSources.add(trafficDataSource);
-      viewer.dataSources.add(vehicleDataSource);
     }
     return viewer;
   }
@@ -116,15 +71,11 @@
 
       const tags = e.tags || {};
       const name = tags.name || tags.ref || `Unidentified Street (${tags.highway || 'road'})`;
-      const lengthDeg = getPathLength(points);
 
       roads.push({
         id: `osm-road-${e.id}-${index}`,
         name,
         points,
-        congestion: 'unknown',
-        lengthDeg,
-        vehicles: []
       });
     });
 
@@ -187,14 +138,6 @@
       state.lastError = err.message;
     }
 
-    // Keep active rerouting/patrol active on reload if their road still exists
-    if (state.patrolActive && !state.roads.some(r => r.id === state.patrolRoadId)) {
-      clearPatrol();
-    }
-    if (state.reroutingActive && !state.roads.some(r => r.id === state.reroutedRoadId)) {
-      clearReroute();
-    }
-
     renderRoadsOnMap();
     updatePanelUi(false);
   }
@@ -202,31 +145,10 @@
   // Clear map layers
   function clearMapEntities() {
     if (trafficDataSource) trafficDataSource.entities.removeAll();
-    if (vehicleDataSource) vehicleDataSource.entities.removeAll();
-    if (state.patrolEntity) {
-      viewer?.entities.remove(state.patrolEntity);
-      state.patrolEntity = null;
-    }
-    if (state.detourEntity) {
-      viewer?.entities.remove(state.detourEntity);
-      state.detourEntity = null;
-    }
   }
 
-  function getCongestionColor(status) {
-    if (state.optimizingSignals) {
-      return Cesium.Color.fromCssColorString('#10b981'); // optimize turns everything green
-    }
-    if (state.gridlockActive) {
-      return Cesium.Color.fromCssColorString('#ef4444'); // gridlock turns everything red
-    }
-    
-    switch (status) {
-      case 'smooth': return Cesium.Color.fromCssColorString('#10b981');
-      case 'moderate': return Cesium.Color.fromCssColorString('#f59e0b');
-      case 'congested': return Cesium.Color.fromCssColorString('#ef4444');
-      default: return Cesium.Color.fromCssColorString('#64748b');
-    }
+  function getRoadColor() {
+    return Cesium.Color.fromCssColorString('#64748b');
   }
 
   function renderRoadsOnMap() {
@@ -235,416 +157,115 @@
 
     state.roads.forEach(r => {
       const positions = r.points.map(p => Cesium.Cartesian3.fromDegrees(p.lon, p.lat, 0));
-      const color = getCongestionColor(r.congestion);
-      
-      // Determine thickness based on congestion
-      const width = (r.congestion === 'congested' && !state.optimizingSignals) ? 4.5 : 3.0;
+      const color = getRoadColor();
 
       trafficDataSource.entities.add({
         id: r.id,
         name: r.name,
         polyline: {
           positions,
-          width,
+          width: 3.0,
           material: new Cesium.PolylineGlowMaterialProperty({
             glowPower: 0.15,
             color: color.withAlpha(0.85)
           }),
           clampToGround: true
         },
-        description: `<b>${r.name}</b><br/>Congestion Level: <span style="font-weight:700;color:${color.toCssColorString()}">${r.congestion.toUpperCase()}</span>`
+        description: `<b>${escapeHtml(r.name)}</b><br/>OpenStreetMap road geometry; live traffic conditions are unavailable.`
       });
     });
 
     viewer.scene.requestRender();
   }
 
-  // Animate active moving vehicles
-  function animateVehicles(deltaTime) {
-    if (!isEnabled || !viewer || !vehicleDataSource) return;
-
-    vehicleDataSource.entities.removeAll();
-
-    // Base speed factor (degrees per second, roughly)
-    const baseSpeed = 0.0003;
-
-    state.roads.forEach(r => {
-      let speedFactor = 1.0;
-      
-      // Adjust speeds based on congestion, signals or gridlocks
-      if (state.optimizingSignals) {
-        speedFactor = 2.2;
-      } else if (state.gridlockActive) {
-        speedFactor = 0.15;
-      } else {
-        if (r.congestion === 'congested') speedFactor = 0.25;
-        else if (r.congestion === 'moderate') speedFactor = 0.6;
-      }
-
-      const points = r.points;
-      
-      r.vehicles.forEach((v, vIndex) => {
-        // Move vehicle progress forward
-        const deltaProgress = (baseSpeed * v.speedOffset * speedFactor / r.lengthDeg) * deltaTime;
-        v.progress = (v.progress + deltaProgress) % 1.0;
-
-        const pos = interpolatePosition(points, v.progress);
-        if (pos) {
-          const cart3 = Cesium.Cartesian3.fromDegrees(pos.lon, pos.lat, 0.5);
-          
-          let color = getCongestionColor(r.congestion);
-          if (state.optimizingSignals) color = Cesium.Color.fromCssColorString('#06b6d4'); // cyber blue glow
-
-          vehicleDataSource.entities.add({
-            position: cart3,
-            point: {
-              pixelSize: 7,
-              color: color,
-              outlineColor: Cesium.Color.WHITE,
-              outlineWidth: 1.5,
-            }
-          });
-        }
-      });
-    });
-
-    // 🚔 Animate Traffic Patrol Entity
-    if (state.patrolActive && state.patrolRoadId) {
-      const road = state.roads.find(r => r.id === state.patrolRoadId);
-      if (road) {
-        // Patrol vehicle moves very quickly (takes ~5 seconds to cover the road)
-        state.patrolProgress += (baseSpeed * 6.5 / road.lengthDeg) * deltaTime;
-        
-        if (state.patrolProgress >= 1.0) {
-          // Patrol vehicle has completed clearing the street
-          road.congestion = 'smooth';
-          clearPatrol();
-          renderRoadsOnMap();
-          updatePanelUi(false);
-        } else {
-          const pos = interpolatePosition(road.points, state.patrolProgress);
-          if (pos) {
-            const cart3 = Cesium.Cartesian3.fromDegrees(pos.lon, pos.lat, 1.0);
-            
-            // Flashing Red & Blue Police Lights
-            const flashTick = Math.floor(Date.now() / 150) % 2 === 0;
-            const patrolColor = flashTick 
-              ? Cesium.Color.fromCssColorString('#0070ff') 
-              : Cesium.Color.fromCssColorString('#ff0022');
-
-            if (!state.patrolEntity) {
-              state.patrolEntity = viewer.entities.add({
-                name: "🚔 HIGHWAY PATROL TASK FORCE",
-                position: cart3,
-                point: {
-                  pixelSize: 12,
-                  color: patrolColor,
-                  outlineColor: Cesium.Color.WHITE,
-                  outlineWidth: 2,
-                },
-                label: {
-                  text: '🚔 PATROL',
-                  font: '9px Courier New, monospace',
-                  style: Cesium.LabelStyle.FILL_AND_OUTLINE,
-                  fillColor: Cesium.Color.CYAN,
-                  outlineColor: Cesium.Color.BLACK,
-                  outlineWidth: 2,
-                  pixelOffset: new Cesium.Cartesian2(0, -14),
-                }
-              });
-            } else {
-              state.patrolEntity.position = cart3;
-              state.patrolEntity.point.color = patrolColor;
-            }
-          }
-        }
-      } else {
-        clearPatrol();
-      }
-    }
-
-    viewer.scene.requestRender();
-  }
-
-  // Setup tab panel HTML content
   function updatePanelUi(isAltAlert) {
     const pane = document.getElementById('intel-panel-traffic');
     if (!pane) return;
 
+    pane.innerHTML = '';
     if (isAltAlert) {
-      pane.innerHTML = `<div class="traffic-zoom-alert">
-        <span style="font-size:20px;display:block;margin-bottom:8px;">📡 ALTITUDE WARNING</span>
-        Zoom in below 15 km to load OpenStreetMap road geometry. Live traffic conditions are unavailable.
-      </div>`;
+      const alert = document.createElement('div');
+      alert.className = 'traffic-zoom-alert';
+      alert.textContent = 'Zoom in below 15 km to load OpenStreetMap road geometry. Live traffic conditions are unavailable.';
+      pane.appendChild(alert);
       return;
     }
 
     if (state.roads.length === 0) {
-      const message = state.lastError
-        ? 'OpenStreetMap road geometry is unavailable for this viewport.'
-        : 'No road geometry found in this viewport.';
-      pane.innerHTML = `<div class="intel-empty">${message}<br/>Live speed, congestion, and incident data are unavailable because no traffic provider is configured.</div>`;
+      const empty = document.createElement('div');
+      empty.className = 'intel-empty';
+      empty.textContent = state.lastError
+        ? 'OpenStreetMap road geometry is unavailable for this viewport. Live traffic data is unavailable.'
+        : 'No road geometry found in this viewport. Live traffic data is unavailable.';
+      pane.appendChild(empty);
       return;
     }
 
-    const totalRoads = state.roads.length;
-    let bannerHtml = `<div class="traffic-alert-banner" style="color:#f59e0b;border-color:rgba(245,158,11,0.3);background:rgba(245,158,11,0.08);">
-      OpenStreetMap road geometry only. Live conditions are unavailable; the controls below are local visual simulations, not dispatch actions.
-    </div>`;
-    if (state.optimizingSignals) {
-      bannerHtml += `<div class="traffic-alert-banner" style="color:#10b981;border-color:rgba(16,185,129,0.3);background:rgba(16,185,129,0.08);">
-        <span>🟢</span> <b>DEMO: signal visualization active</b>
-      </div>`;
-    } else if (state.gridlockActive) {
-      bannerHtml += `<div class="traffic-alert-banner" style="color:#ef4444;border-color:rgba(239,68,68,0.3);background:rgba(239,68,68,0.08);">
-        <span>🔴</span> <b>DEMO: gridlock visualization active</b>
-      </div>`;
-    } else if (state.patrolActive) {
-      const pRoad = state.roads.find(r => r.id === state.patrolRoadId);
-      bannerHtml += `<div class="traffic-alert-banner" style="color:#38bdf8;border-color:rgba(56,189,248,0.3);background:rgba(56,189,248,0.08);">
-        <span>🚔</span> <b>DEMO: patrol animation on ${escapeHtml(pRoad ? pRoad.name.split(' ')[0] : 'street')}</b>
-      </div>`;
-    } else if (state.reroutingActive) {
-      const rRoad = state.roads.find(r => r.id === state.reroutedRoadId);
-      bannerHtml += `<div class="traffic-alert-banner" style="color:#f59e0b;border-color:rgba(245,158,11,0.3);background:rgba(245,158,11,0.08);">
-        <span>⚠️</span> <b>DEMO: detour overlay on ${escapeHtml(rRoad ? rRoad.name.split(' ')[0] : 'street')}</b>
-      </div>`;
-    }
+    const container = document.createElement('div');
+    container.className = 'traffic-overview-container';
+    const notice = document.createElement('div');
+    notice.className = 'traffic-alert-banner';
+    notice.textContent = 'OpenStreetMap road geometry only. Live traffic conditions are unavailable.';
+    container.appendChild(notice);
 
-    let html = `
-      <div class="traffic-overview-container">
-        ${bannerHtml}
-        
-        <div class="traffic-metric-card">
-          <div class="traffic-metric-title">Traffic data status</div>
-          <div class="traffic-metric-value" style="color:#f59e0b;">UNAVAILABLE</div>
-          <div style="font-size:10px;color:var(--text-secondary);margin-top:8px;">
-            ${totalRoads} OpenStreetMap road segments loaded; no live speeds or incidents are available.
-          </div>
-        </div>
+    const metric = document.createElement('div');
+    metric.className = 'traffic-metric-card';
+    metric.innerHTML = '<div class="traffic-metric-title">Traffic data status</div><div class="traffic-metric-value" style="color:#f59e0b;">UNAVAILABLE</div>';
+    const detail = document.createElement('div');
+    detail.style.cssText = 'font-size:10px;color:var(--text-secondary);margin-top:8px;';
+    detail.textContent = state.roads.length + ' road segments loaded; no live speeds or incidents are available.';
+    metric.appendChild(detail);
+    container.appendChild(metric);
 
-        <!-- Operations Console -->
-        <h3 class="traffic-actions-header">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M21 9H3M21 15H3M12 3v18"/></svg>
-          Local Demo Controls — No Dispatch
-        </h3>
-        
-        <div class="traffic-actions-grid">
-          <button class="traffic-action-btn btn-optimize" id="btnOptSignals" title="Local visual simulation only; no signal system is connected" ${state.optimizingSignals ? 'disabled style="opacity:0.5"' : ''}>
-            🚦 Demo Signal Sync
-          </button>
-          <button class="traffic-action-btn btn-patrol" id="btnDepPatrol" title="Local visual simulation only; no patrol is dispatched" ${state.patrolActive ? 'disabled style="opacity:0.5"' : ''}>
-            🚔 Demo Patrol
-          </button>
-          <button class="traffic-action-btn btn-reroute" id="btnRerouteTraffic" title="Local visual simulation only; no routing system is connected" ${state.reroutingActive ? 'disabled style="opacity:0.5"' : ''}>
-            ⚠️ Demo Detour
-          </button>
-          <button class="traffic-action-btn btn-gridlock" id="btnTriggerGridlock" title="Local visual simulation only">
-            🚨 ${state.gridlockActive ? 'Clear Demo Gridlock' : 'Demo Gridlock'}
-          </button>
-        </div>
+    const heading = document.createElement('h3');
+    heading.className = 'traffic-actions-header';
+    heading.textContent = 'OpenStreetMap Road Segments';
+    container.appendChild(heading);
 
-        <!-- Monitored Roads List -->
-        <h3 class="traffic-actions-header">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
-          OpenStreetMap Road Segments
-        </h3>
-        
-        <div class="traffic-roads-list">
-    `;
-
+    const list = document.createElement('div');
+    list.className = 'traffic-roads-list';
     const sortedRoads = [...state.roads].sort((a, b) => a.name.localeCompare(b.name));
-
-    sortedRoads.forEach(r => {
-      html += `
-        <article class="traffic-card-road" data-road-id="${r.id}">
-          <div class="traffic-road-head">
-            <span class="traffic-road-title" title="${escapeHtml(r.name)}">${escapeHtml(r.name)}</span>
-            <span class="traffic-status-pill">ROAD GEOMETRY</span>
-          </div>
-          <div class="traffic-road-meta">
-            <span>Live speed: unavailable</span>
-            <span>Traffic data: not configured</span>
-          </div>
-        </article>
-      `;
+    sortedRoads.forEach((road) => {
+      const card = document.createElement('article');
+      card.className = 'traffic-card-road';
+      card.dataset.roadId = road.id;
+      const cardHeading = document.createElement('div');
+      cardHeading.className = 'traffic-road-head';
+      const title = document.createElement('span');
+      title.className = 'traffic-road-title';
+      title.title = road.name;
+      title.textContent = road.name;
+      const badge = document.createElement('span');
+      badge.className = 'traffic-status-pill';
+      badge.textContent = 'ROAD GEOMETRY';
+      cardHeading.append(title, badge);
+      card.appendChild(cardHeading);
+      const meta = document.createElement('div');
+      meta.className = 'traffic-road-meta';
+      meta.innerHTML = '<span>Live speed: unavailable</span><span>Traffic data: not configured</span>';
+      card.appendChild(meta);
+      list.appendChild(card);
     });
+    container.appendChild(list);
+    pane.appendChild(container);
 
-    html += `
-        </div>
-      </div>
-    `;
-
-    pane.innerHTML = html;
-
-    // Bind event handlers
-    document.getElementById('btnOptSignals')?.addEventListener('click', optimizeSignalsAction);
-    document.getElementById('btnDepPatrol')?.addEventListener('click', deployPatrolAction);
-    document.getElementById('btnRerouteTraffic')?.addEventListener('click', rerouteTrafficAction);
-    document.getElementById('btnTriggerGridlock')?.addEventListener('click', toggleGridlockAction);
-
-    // Bind card clicks for fly-to
-    pane.querySelectorAll('.traffic-card-road').forEach(card => {
+    list.querySelectorAll('.traffic-card-road').forEach((card) => {
       card.addEventListener('click', () => {
-        const roadId = card.dataset.roadId;
-        const road = state.roads.find(r => r.id === roadId);
-        if (road && road.points.length > 0) {
-          state.selectedRoadId = roadId;
-          const center = road.points[Math.floor(road.points.length / 2)];
-          
-          viewer.camera.flyTo({
-            destination: Cesium.Cartesian3.fromDegrees(center.lon, center.lat, 2200),
-            orientation: {
-              heading: Cesium.Math.toRadians(0),
-              pitch: Cesium.Math.toRadians(-45),
-              roll: 0
-            },
-            duration: 1.8
-          });
-        }
+        const road = state.roads.find((item) => item.id === card.dataset.roadId);
+        if (!road || road.points.length === 0) return;
+        state.selectedRoadId = road.id;
+        const center = road.points[Math.floor(road.points.length / 2)];
+        viewer.camera.flyTo({
+          destination: Cesium.Cartesian3.fromDegrees(center.lon, center.lat, 2200),
+          orientation: {
+            heading: Cesium.Math.toRadians(0),
+            pitch: Cesium.Math.toRadians(-45),
+            roll: 0
+          },
+          duration: 1.8
+        });
       });
     });
-  }
-
-  // 🟢 Action: Optimize Signals
-  function optimizeSignalsAction() {
-    if (state.optimizingSignals) return;
-    state.optimizingSignals = true;
-    
-    // Clear other simulation states
-    if (state.gridlockActive) clearGridlock();
-
-    renderRoadsOnMap();
-    updatePanelUi(false);
-
-    // Reset after 15 seconds
-    state.signalTimer = setTimeout(() => {
-      state.optimizingSignals = false;
-      renderRoadsOnMap();
-      updatePanelUi(false);
-    }, 15000);
-  }
-
-  // 🚔 Action: Deploy Patrol Task Force
-  function deployPatrolAction() {
-    if (state.patrolActive) return;
-
-    // Find the most congested road
-    const congestedRoad = state.roads.find(r => r.congestion === 'congested') || 
-                          state.roads.find(r => r.congestion === 'moderate') ||
-                          state.roads[0];
-
-    if (!congestedRoad) return;
-
-    state.patrolActive = true;
-    state.patrolRoadId = congestedRoad.id;
-    state.patrolProgress = 0;
-
-    updatePanelUi(false);
-  }
-
-  function clearPatrol() {
-    state.patrolActive = false;
-    state.patrolRoadId = null;
-    state.patrolProgress = 0;
-    if (state.patrolEntity) {
-      viewer?.entities.remove(state.patrolEntity);
-      state.patrolEntity = null;
-    }
-  }
-
-  // ⚠️ Action: Emergency Detour Reroute
-  function rerouteTrafficAction() {
-    if (state.reroutingActive) return;
-
-    const congestedRoad = state.roads.find(r => r.congestion === 'congested') || 
-                          state.roads.find(r => r.congestion === 'moderate') ||
-                          state.roads[0];
-
-    if (!congestedRoad || congestedRoad.points.length < 2) return;
-
-    state.reroutingActive = true;
-    state.reroutedRoadId = congestedRoad.id;
-
-    // Generate detour points offset from the road to represent a physical bypass
-    const midIdx = Math.floor(congestedRoad.points.length / 2);
-    const start = congestedRoad.points[0];
-    const end = congestedRoad.points[congestedRoad.points.length - 1];
-    
-    // Detour curves out to the side
-    const curveOffsetLat = 0.0015;
-    const curveOffsetLon = 0.0015;
-
-    const detourPoints = [
-      Cesium.Cartesian3.fromDegrees(start.lon, start.lat, 0),
-      Cesium.Cartesian3.fromDegrees(start.lon + curveOffsetLon, start.lat + curveOffsetLat, 0),
-      Cesium.Cartesian3.fromDegrees(end.lon + curveOffsetLon, end.lat + curveOffsetLat, 0),
-      Cesium.Cartesian3.fromDegrees(end.lon, end.lat, 0)
-    ];
-
-    // Add a flashing detour route polyline
-    state.detourEntity = viewer.entities.add({
-      name: "⚠️ EMERGENCY TRAFFIC BYPASS DETOUR",
-      polyline: {
-        positions: detourPoints,
-        width: 3.5,
-        material: new Cesium.PolylineDashMaterialProperty({
-          color: Cesium.Color.fromCssColorString('#f59e0b'),
-          dashLength: 16.0
-        }),
-        clampToGround: true
-      }
-    });
-
-    // Animate the detour dashed line flashing
-    let flash = false;
-    const detourFlashTimer = setInterval(() => {
-      if (!state.reroutingActive || !state.detourEntity) {
-        clearInterval(detourFlashTimer);
-        return;
-      }
-      flash = !flash;
-      state.detourEntity.polyline.width = flash ? 5.0 : 2.5;
-    }, 500);
-
-    // Decongest target road
-    congestedRoad.congestion = 'smooth';
-    renderRoadsOnMap();
-    updatePanelUi(false);
-
-    // Revert detour after 12 seconds
-    setTimeout(() => {
-      clearReroute();
-      updatePanelUi(false);
-    }, 12000);
-  }
-
-  function clearReroute() {
-    state.reroutingActive = false;
-    state.reroutedRoadId = null;
-    if (state.detourEntity) {
-      viewer?.entities.remove(state.detourEntity);
-      state.detourEntity = null;
-    }
-  }
-
-  // 🔴 Action: Toggle Gridlock
-  function toggleGridlockAction() {
-    if (state.gridlockActive) {
-      clearGridlock();
-    } else {
-      state.gridlockActive = true;
-      if (state.optimizingSignals) {
-        state.optimizingSignals = false;
-        clearTimeout(state.signalTimer);
-      }
-    }
-    renderRoadsOnMap();
-    updatePanelUi(false);
-  }
-
-  function clearGridlock() {
-    state.gridlockActive = false;
   }
 
   function setTrafficEnabled(on) {
@@ -662,14 +283,6 @@
       // Listen for camera movements to load new OSM roads on map view updates
       cameraListener = viewer.camera.moveEnd.addEventListener(fetchTrafficData);
 
-      // Register delta-time animation loop for vehicles
-      let lastTime = Date.now();
-      clockListener = viewer.clock.onTick.addEventListener(() => {
-        const now = Date.now();
-        const deltaTime = (now - lastTime) / 1000;
-        lastTime = now;
-        animateVehicles(deltaTime);
-      });
     } else {
       clearInterval(updateTimer);
       updateTimer = null;
@@ -678,14 +291,6 @@
         cameraListener(); // unsubscribe camera moveEnd
         cameraListener = null;
       }
-      if (clockListener) {
-        clockListener(); // unsubscribe animation tick
-        clockListener = null;
-      }
-
-      clearPatrol();
-      clearReroute();
-      clearGridlock();
       state.roads = [];
       state.lastBbox = null;
 

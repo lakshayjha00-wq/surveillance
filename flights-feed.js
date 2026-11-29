@@ -1,10 +1,16 @@
 /**
- * Live flight data aggregator — civilian (OpenSky / FR24) + military (adsb.lol)
+ * Live flight data aggregator — civilian (OpenSky) + military (adsb.lol)
  */
 
 const FEET_TO_M = 0.3048;
 const KNOTS_TO_MS = 0.514444;
+const { EventEmitter } = require('events');
 const { registerJob, runJob } = require('./lib/job-monitor');
+const { normalizeSourceRecord } = require('./src/core/source-registry');
+const { createSourceAdapter } = require('./src/core/source-adapter');
+const { config } = require('./src/config/env');
+
+const OPENSKY_AUTH_URL = 'https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token';
 
 function parseAdsbAltMeters(ac) {
   if (ac.alt_baro === 'ground') {
@@ -23,6 +29,9 @@ function mapAdsbAircraft(ac) {
 
   const altM = parseAdsbAltMeters(ac);
   const track = ac.track ?? ac.true_heading ?? ac.mag_heading ?? 0;
+  const seenPositionSeconds = ac.seen_pos === null || ac.seen_pos === undefined || ac.seen_pos === ''
+    ? null
+    : Number(ac.seen_pos);
 
   return {
     id: `mil-${ac.hex}`,
@@ -30,6 +39,9 @@ function mapAdsbAircraft(ac) {
     country: ac.dbFlags ? 'Military (adsb.lol)' : 'Unknown',
     lat: ac.lat,
     lon: ac.lon,
+    observedAt: Number.isFinite(seenPositionSeconds) && seenPositionSeconds >= 0
+      ? new Date(Date.now() - seenPositionSeconds * 1000).toISOString()
+      : null,
     track,
     alt: altM,
     velocity: gs * KNOTS_TO_MS,
@@ -71,12 +83,85 @@ async function fetchAllAdsbData(fetchWithTimeout, log) {
   return allFlights;
 }
 
+function providerHttpError(provider, response) {
+  const error = new Error(`${provider} returned ${response.status}`);
+  error.statusCode = response.status;
+  const retryAfter = response.headers?.get?.('retry-after') ??
+    response.headers?.get?.('x-rate-limit-retry-after-seconds');
+  if (retryAfter !== null && retryAfter !== undefined) {
+    const seconds = Number(retryAfter);
+    const retryAt = Date.parse(retryAfter);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      error.retryAfterMs = seconds * 1000;
+    } else if (Number.isFinite(retryAt)) {
+      error.retryAfterMs = Math.max(0, retryAt - Date.now());
+    }
+  }
+  return error;
+}
+
+function createOpenSkyTokenProvider({
+  fetchWithTimeout,
+  clientId,
+  clientSecret,
+  now = Date.now,
+}) {
+  if (!clientId && !clientSecret) return null;
+  if (!clientId || !clientSecret || typeof fetchWithTimeout !== 'function') {
+    throw new TypeError('OpenSky OAuth requires both client credentials and a fetch function');
+  }
+
+  let token = null;
+  let expiresAt = 0;
+  let refreshPromise = null;
+
+  async function getToken() {
+    if (token && now() < expiresAt - 30000) return token;
+    if (!refreshPromise) {
+      refreshPromise = (async () => {
+        const response = await fetchWithTimeout(OPENSKY_AUTH_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'client_credentials',
+            client_id: clientId,
+            client_secret: clientSecret,
+          }),
+        }, 15000);
+        if (!response.ok) throw providerHttpError('OpenSky authentication service', response);
+        const result = await response.json();
+        if (typeof result.access_token !== 'string' || !result.access_token) {
+          throw new Error('OpenSky authentication response did not contain an access token');
+        }
+        const expiresIn = Number(result.expires_in);
+        token = result.access_token;
+        expiresAt = now() + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 1800) * 1000;
+        return token;
+      })();
+    }
+
+    try {
+      return await refreshPromise;
+    } finally {
+      refreshPromise = null;
+    }
+  }
+
+  return {
+    getToken,
+    invalidate() {
+      token = null;
+      expiresAt = 0;
+    },
+  };
+}
+
   async function fetchAdsbMilitary(fetchWithTimeout, log) {
   log('Fetching military aircraft from adsb.lol...', 'FLIGHTS');
   const response = await fetchWithTimeout('https://api.adsb.lol/v2/mil', {
     headers: { 'User-Agent': 'Earth3DGlobe/1.0', Accept: 'application/json' }
   }, 25000);
-  if (!response.ok) throw new Error(`adsb.lol returned ${response.status}`);
+  if (!response.ok) throw providerHttpError('adsb.lol', response);
   const data = await response.json();
   const flights = [];
   for (const ac of data.ac || []) {
@@ -88,12 +173,19 @@ async function fetchAllAdsbData(fetchWithTimeout, log) {
 
 
 
-async function fetchOpenSky(fetchWithTimeout, log) {
+async function fetchOpenSky(fetchWithTimeout, log, tokenProvider = null) {
   log('Fetching civilian aircraft from OpenSky Network...', 'FLIGHTS');
-  const response = await fetchWithTimeout('https://opensky-network.org/api/states/all', {
-    headers: { 'User-Agent': 'Earth3DGlobe/1.0' }
-  }, 15000);
-  if (!response.ok) throw new Error(`OpenSky returned ${response.status}`);
+  const request = async () => {
+    const headers = { 'User-Agent': 'Earth3DGlobe/1.0' };
+    if (tokenProvider) headers.Authorization = `Bearer ${await tokenProvider.getToken()}`;
+    return fetchWithTimeout('https://opensky-network.org/api/states/all', { headers }, 15000);
+  };
+  let response = await request();
+  if (response.status === 401 && tokenProvider) {
+    tokenProvider.invalidate();
+    response = await request();
+  }
+  if (!response.ok) throw providerHttpError('OpenSky', response);
   const osData = await response.json();
   const flights = [];
   for (const s of osData.states || []) {
@@ -106,6 +198,9 @@ async function fetchOpenSky(fetchWithTimeout, log) {
       country: s[2] || 'Unknown',
       lat: s[6],
       lon: s[5],
+      observedAt: Number.isFinite(s[3]) && s[3] > 0
+        ? new Date(s[3] * 1000).toISOString()
+        : null,
       track: s[10] || 0,
       alt,
       velocity: s[9] || 0,
@@ -117,47 +212,11 @@ async function fetchOpenSky(fetchWithTimeout, log) {
   return flights;
 }
 
-async function fetchFR24(fetch) {
-  const response = await fetch('https://data-cloud.flightradar24.com/zones/fcgi/feed.js?bounds=90,-90,-180,180&faa=1&satellite=1&mlat=1&flarm=1&adsb=1&gnd=0&air=1&vehicles=0&estimated=1&maxage=300&gliders=0&stats=0', {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-      'Accept': 'application/json'
-    },
-    timeout: 12000
-  });
-  if (!response.ok) throw new Error(`FlightRadar24 returned ${response.status}`);
-  const data = await response.json();
-  const flights = [];
-  for (const key in data) {
-    const f = data[key];
-    if (!Array.isArray(f) || f.length < 10) continue;
-    const altFt = f[4];
-    if (altFt == null || altFt < 100) continue;
-    flights.push({
-      id: String(f[0] || key),
-      callsign: f[16] || f[9] || 'Unknown',
-      country: f[11] ? `${f[11]} → ${f[12]}` : 'Unknown',
-      lat: f[1],
-      lon: f[2],
-      track: f[3] || 0,
-      alt: altFt * FEET_TO_M,
-      velocity: (f[5] || 0) * KNOTS_TO_MS,
-      isMilitary: false,
-      source: 'flightradar24'
-    });
+async function fetchCivilian(source, fetchWithTimeout, log, tokenProvider = null) {
+  if (source === 'auto' || source === 'opensky') {
+    return fetchOpenSky(fetchWithTimeout, log, tokenProvider);
   }
-  return flights;
-}
-
-async function fetchCivilian(source, fetchWithTimeout, fetch, log) {
-  if (source === 'fr24') return fetchFR24(fetch);
-  if (source === 'opensky') return fetchOpenSky(fetchWithTimeout, log);
-  try {
-    return await fetchOpenSky(fetchWithTimeout, log);
-  } catch {
-    log('OpenSky unavailable, falling back to FR24...', 'FLIGHTS');
-    return await fetchFR24(fetch);
-  }
+  throw new Error(`Unsupported civilian flight source: ${source}`);
 }
 
 function mergeFlights(civilian, military) {
@@ -167,21 +226,57 @@ function mergeFlights(civilian, military) {
   return Array.from(byId.values());
 }
 
-function createFlightFeed({ fetchWithTimeout, fetch, log }) {
-  const REFRESH_MS = 5000;
+function createFlightFeed({
+  fetchWithTimeout,
+  log,
+  observationStore = null,
+  refreshIntervalMs,
+  autoStart = true,
+  openSkyTokenProvider,
+}) {
+  const tokenProvider = openSkyTokenProvider || createOpenSkyTokenProvider({
+    fetchWithTimeout,
+    clientId: config.openskyClientId,
+    clientSecret: config.openskyClientSecret,
+  });
+  const pollingIntervalMs = refreshIntervalMs ??
+    (tokenProvider ? 2 * 60 * 1000 : 15 * 60 * 1000);
   registerJob('flight-feed-refresh', {
     name: 'Flight data refresh',
-    intervalMs: REFRESH_MS
+    intervalMs: pollingIntervalMs
   });
+  const updates = new EventEmitter();
+  const adapters = {
+    opensky: createSourceAdapter({
+      id: 'opensky',
+      fetch: () => fetchOpenSky(fetchWithTimeout, log, tokenProvider),
+      normalize: (record) => normalizeSourceRecord('opensky', record),
+      maxRetries: 0,
+      baseDelayMs: 30000,
+      maxDelayMs: 10 * 60 * 1000,
+    }),
+    'adsb.lol': createSourceAdapter({
+      id: 'adsb.lol',
+      fetch: () => fetchAdsbMilitary(fetchWithTimeout, log),
+      normalize: (record) => normalizeSourceRecord('adsb.lol', record),
+      maxRetries: 0,
+      baseDelayMs: 30000,
+      maxDelayMs: 10 * 60 * 1000,
+    }),
+  };
   let state = {
     flights: [],
     timestamp: 0,
+    version: 0,
     civilian: 0,
     military: 0,
     source: 'auto',
     refreshing: false,
-    lastError: null
+    lastError: null,
+    sourceStatuses: {},
   };
+  let lastFlightSignature = null;
+  let timer = null;
 
   function refresh(source = state.source) {
     return runJob('flight-feed-refresh', async () => {
@@ -189,23 +284,78 @@ function createFlightFeed({ fetchWithTimeout, fetch, log }) {
       state.source = source;
       try {
         const [civResult, milResult] = await Promise.allSettled([
-          fetchCivilian(source, fetchWithTimeout, fetch, log),
-          fetchAdsbMilitary(fetchWithTimeout, log)
+          adapters.opensky.fetch(),
+          adapters['adsb.lol'].fetch(),
         ]);
 
-        const civilian = civResult.status === 'fulfilled' ? civResult.value : [];
-        const military = milResult.status === 'fulfilled' ? milResult.value : [];
+        const civilian = civResult.status === 'fulfilled'
+          ? civResult.value
+          : state.flights.filter((flight) => !flight.isMilitary);
+        const military = milResult.status === 'fulfilled'
+          ? milResult.value
+          : state.flights.filter((flight) => flight.isMilitary);
+        state.sourceStatuses = {
+          opensky: adapters.opensky.getStatus(),
+          'adsb.lol': adapters['adsb.lol'].getStatus(),
+        };
+        if (observationStore) {
+          await Promise.all(Object.values(adapters).map((adapter) =>
+            observationStore.setSourceStatus({
+              ...adapter.getStatus(),
+              provider: adapter.id,
+            })
+          ));
+        }
 
         if (civResult.status === 'rejected' && milResult.status === 'rejected') {
           throw new Error(`${civResult.reason?.message}; ${milResult.reason?.message}`);
         }
 
-        state.flights = mergeFlights(civilian, military);
+        const flights = mergeFlights(civilian, military);
+        const normalizedEvents = [
+          ...(civResult.status === 'fulfilled' ? civilian.map(adapters.opensky.normalize) : []),
+          ...(milResult.status === 'fulfilled' ? military.map(adapters['adsb.lol'].normalize) : []),
+        ];
+        let storageError = null;
+        if (observationStore && normalizedEvents.length) {
+          try {
+            await observationStore.persistNormalizedBatch({
+              events: normalizedEvents,
+              observations: normalizedEvents,
+            });
+          } catch (error) {
+            storageError = error;
+          }
+        }
+        const signature = JSON.stringify({
+          civilian: civilian.length,
+          military: military.length,
+          flights: [...flights].sort((a, b) => String(a.id).localeCompare(String(b.id))),
+        });
+        const changed = signature !== lastFlightSignature;
+        state.flights = flights;
         state.civilian = civilian.length;
         state.military = military.length;
         state.timestamp = Date.now();
         state.lastError = null;
-        log(`Live feed: ${state.flights.length} aircraft (${state.civilian} civ + ${state.military} mil)`, 'FLIGHTS');
+        if (changed) {
+          lastFlightSignature = signature;
+          state.version++;
+          updates.emit('update', state);
+        }
+        const sourceErrors = [civResult, milResult]
+          .filter((result) => result.status === 'rejected')
+          .map((result) => result.reason?.message || String(result.reason));
+        state.lastError = storageError
+          ? `Observation storage failed: ${storageError.message}`
+          : sourceErrors.length ? sourceErrors.join('; ') : null;
+        const detail = `Live feed: ${state.flights.length} aircraft (${state.civilian} civ + ${state.military} mil)`;
+        log(state.lastError ? `${detail}; ${state.lastError}` : detail, 'FLIGHTS');
+        if (storageError) throw storageError;
+        return {
+          degraded: sourceErrors.length > 0,
+          detail: state.lastError || detail,
+        };
       } catch (err) {
         state.lastError = err.message;
         throw err;
@@ -218,18 +368,28 @@ function createFlightFeed({ fetchWithTimeout, fetch, log }) {
     });
   }
 
-  refresh('auto');
-  const timer = setInterval(() => refresh(state.source), REFRESH_MS);
+  if (autoStart) {
+    refresh('auto');
+    timer = setInterval(() => refresh(state.source), pollingIntervalMs);
+  }
 
   return {
     getState: () => state,
     refresh,
-    stop: () => clearInterval(timer)
+    onUpdate(listener) {
+      updates.on('update', listener);
+      return () => updates.off('update', listener);
+    },
+    stop() {
+      clearInterval(timer);
+    },
+    getAdapters: () => Object.values(adapters),
   };
 }
 
 module.exports = {
   createFlightFeed,
+  createOpenSkyTokenProvider,
   fetchCivilian,
   fetchAdsbMilitary,
   mergeFlights

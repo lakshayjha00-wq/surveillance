@@ -1,6 +1,15 @@
-const { db } = require('./satellite-db');
+const {
+  db,
+  initDB,
+  persistNormalizedBatch,
+  setSourceStatus,
+  withTransaction,
+} = require('./satellite-db');
 const fetch = require('node-fetch');
 const { registerJob, runJob } = require('./lib/job-monitor');
+const { config } = require('./src/config/env');
+const { normalizeSourceRecord } = require('./src/core/source-registry');
+const { createSourceAdapter } = require('./src/core/source-adapter');
 
 const LOG_CATEGORY = 'FIRMS-SERVICE';
 const log = (msg, level = 'info') => {
@@ -21,12 +30,63 @@ const SOURCES = [
 const SYNC_INTERVAL_MS = 30 * 60 * 1000;
 let syncTimer = null;
 let starting = false;
+let schemaPromise = null;
+
+function acquisitionTimestamp(event) {
+  if (!event.acq_date || event.acq_time === undefined || event.acq_time === null) return null;
+  const dateParts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(event.acq_date));
+  const paddedTime = String(event.acq_time).padStart(4, '0');
+  if (!dateParts || !/^\d{4}$/.test(paddedTime)) return null;
+  const year = Number(dateParts[1]);
+  const month = Number(dateParts[2]);
+  const day = Number(dateParts[3]);
+  const hour = Number(paddedTime.slice(0, 2));
+  const minute = Number(paddedTime.slice(2));
+  if (hour > 23 || minute > 59) return null;
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) return null;
+  return date.getTime();
+}
+
+const sourceAdapters = SOURCES.map((source) => createSourceAdapter({
+  id: `nasa-firms-${source.toLowerCase()}`,
+  fetch: async () => {
+    if (!config.firmsMapKey) throw new Error('FIRMS_MAP_KEY is not configured');
+    const url = `https://firms.modaps.eosdis.nasa.gov/api/area/csv/${config.firmsMapKey}/${source}/${BOUNDING_BOX}/${DAY_RANGE}`;
+    const response = await fetch(url);
+    if (!response.ok) {
+      const error = new Error(`NASA FIRMS returned HTTP ${response.status}`);
+      error.statusCode = response.status;
+      throw error;
+    }
+
+    const csvText = await response.text();
+    if (/invalid|unauthorized|no data available/i.test(csvText)) {
+      if (/no data available/i.test(csvText)) return [];
+      throw new Error('NASA FIRMS rejected the configured credentials or request');
+    }
+    return parseCSV(csvText);
+  },
+  normalize: (record) => normalizeSourceRecord('firms', {
+    ...record,
+    instrument: record.instrument || source,
+    timestamp: acquisitionTimestamp(record),
+  }),
+  maxRetries: 2,
+  baseDelayMs: 500,
+  maxDelayMs: 5000,
+}));
 
 /**
  * Initializes the thermal_events table and unique index
  */
 function initSchema() {
-  return new Promise((resolve, reject) => {
+  if (schemaPromise) return schemaPromise;
+  schemaPromise = initDB().then(() => new Promise((resolve, reject) => {
     if (!db) {
       return reject(new Error('Database connection is not available. Ensure satellite-db.js is initialized.'));
     }
@@ -60,12 +120,22 @@ function initSchema() {
             log(`Failed to create unique index: ${errIndex.message}`, 'error');
             return reject(errIndex);
           }
-          log('Database schema for thermal_events initialized successfully.', 'info');
-          resolve();
+          db.run('CREATE INDEX IF NOT EXISTS idx_thermal_events_timestamp ON thermal_events(timestamp DESC)', (timeIndexError) => {
+            if (timeIndexError) return reject(timeIndexError);
+            db.run('CREATE INDEX IF NOT EXISTS idx_thermal_events_sensor_time ON thermal_events(sensor, timestamp DESC)', (sourceIndexError) => {
+              if (sourceIndexError) return reject(sourceIndexError);
+              log('Database schema for thermal_events initialized successfully.', 'info');
+              resolve();
+            });
+          });
         });
       });
     });
+  })).catch((error) => {
+    schemaPromise = null;
+    throw error;
   });
+  return schemaPromise;
 }
 
 /**
@@ -109,205 +179,135 @@ function isLowConfidence(confidence) {
 }
 
 /**
- * Generates realistic mock active fire events in the Middle East
- */
-function generateMockEvents() {
-  log('Generating realistic mock thermal events for the Middle East region...', 'info');
-  const mockSensors = ['MODIS', 'VIIRS'];
-  const mockEvents = [];
-  const now = new Date();
-
-  // Create a few hotspots around known coordinates in the Middle East
-  // (e.g., oil fields, desert regions, industrial areas)
-  const majorLocations = [
-    { name: 'Ghawar Oil Field, Saudi Arabia', lat: 25.9, lon: 49.1 },
-    { name: 'Rumaila, Iraq', lat: 30.2, lon: 47.3 },
-    { name: 'Deir ez-Zor, Syria', lat: 35.3, lon: 40.15 },
-    { name: 'Western Desert, Egypt', lat: 27.5, lon: 28.3 },
-    { name: 'Marib, Yemen', lat: 15.4, lon: 45.3 },
-    { name: 'Ahvaz region, Iran', lat: 31.3, lon: 48.7 },
-    // Crisis-zone correlated hotspots (for map + panel linkage)
-    { name: 'Donbas industrial corridor', lat: 48.2, lon: 37.9 },
-    { name: 'Levant border sector', lat: 33.1, lon: 35.7 },
-    { name: 'Taiwan Strait approaches', lat: 24.4, lon: 119.6 },
-    { name: 'Bab al-Mandeb shipping lane', lat: 13.4, lon: 43.2 },
-    { name: 'Khartoum metro', lat: 15.5, lon: 32.6 },
-    { name: 'DMZ flash sector', lat: 37.9, lon: 127.0 },
-  ];
-
-  for (const loc of majorLocations) {
-    // Generate 1-3 hotspots around each major location
-    const numHotspots = Math.floor(Math.random() * 3) + 1;
-    for (let i = 0; i < numHotspots; i++) {
-      // Add slight jitter
-      const lat = parseFloat((loc.lat + (Math.random() - 0.5) * 0.4).toFixed(4));
-      const lon = parseFloat((loc.lon + (Math.random() - 0.5) * 0.4).toFixed(4));
-      const brightness = parseFloat((300 + Math.random() * 150).toFixed(2)); // 300 to 450 Kelvin
-      const isHigh = Math.random() > 0.7;
-      const confidence = isHigh ? 'h' : 'n'; // nominal or high
-      const sensor = mockSensors[Math.floor(Math.random() * mockSensors.length)];
-      
-      const acqDate = now.toISOString().split('T')[0];
-      const acqTime = `${now.getUTCHours().toString().padStart(2, '0')}${now.getUTCMinutes().toString().padStart(2, '0')}`;
-      
-      mockEvents.push({
-        latitude: lat,
-        longitude: lon,
-        brightness,
-        confidence,
-        acq_date: acqDate,
-        acq_time: acqTime,
-        instrument: sensor
-      });
-    }
-  }
-
-  return mockEvents;
-}
-
-/**
  * Saves thermal events into the SQLite database
  */
-function saveEventsToDb(events) {
-  return new Promise((resolve, reject) => {
-    if (!events.length) return resolve(0);
+function saveEventsToDb(events, source) {
+  return (async () => {
+    await initSchema();
+    const validEvents = events.map((event) => ({
+      ...event,
+      timestamp: acquisitionTimestamp(event),
+    })).filter((event) =>
+      event.timestamp !== null &&
+      Number.isFinite(Number(event.latitude)) &&
+      Number.isFinite(Number(event.longitude))
+    );
+    if (validEvents.length === 0) return 0;
 
-    db.serialize(() => {
-      db.run('BEGIN TRANSACTION');
-      const stmt = db.prepare(`
-        INSERT OR IGNORE INTO thermal_events 
-        (latitude, longitude, brightness, confidence, timestamp, sensor, acq_date, acq_time)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `);
+    const adapterIndex = SOURCES.indexOf(source);
+    const adapter = sourceAdapters[adapterIndex];
+    if (!adapter) throw new Error(`No NASA FIRMS adapter found for source "${source}"`);
+    const normalizedEvents = validEvents.map((event) => adapter.normalize({
+      ...event,
+      sourceProduct: source,
+    }));
 
-      let insertedCount = 0;
-      for (const event of events) {
-        // Calculate timestamp from acq_date and acq_time
-        let timestamp = Date.now();
-        if (event.acq_date && event.acq_time) {
-          const paddedTime = event.acq_time.toString().padStart(4, '0');
-          const hh = paddedTime.substring(0, 2);
-          const mm = paddedTime.substring(2, 4);
-          const isoString = `${event.acq_date}T${hh}:${mm}:00Z`;
-          const parsedTime = Date.parse(isoString);
-          if (!isNaN(parsedTime)) {
-            timestamp = parsedTime;
-          }
+    let insertedCount = 0;
+    await withTransaction(async () => {
+      for (let offset = 0; offset < validEvents.length; offset += config.ingestionBatchSize) {
+        const batch = validEvents.slice(offset, offset + config.ingestionBatchSize);
+        for (const event of batch) {
+          const result = await new Promise((resolve, reject) => {
+            db.run(
+              `INSERT OR IGNORE INTO thermal_events
+                (latitude, longitude, brightness, confidence, timestamp, sensor, acq_date, acq_time)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                Number(event.latitude),
+                Number(event.longitude),
+                Number(event.brightness),
+                event.confidence,
+                event.timestamp,
+                event.instrument || 'UNKNOWN',
+                event.acq_date,
+                event.acq_time,
+              ],
+              function onRun(error) {
+                if (error) return reject(error);
+                resolve(this.changes);
+              }
+            );
+          });
+          insertedCount += result;
         }
-
-        const lat = parseFloat(event.latitude);
-        const lon = parseFloat(event.longitude);
-        const bright = parseFloat(event.brightness);
-        const conf = event.confidence;
-        const sensor = event.instrument || 'UNKNOWN';
-
-        stmt.run([lat, lon, bright, conf, timestamp, sensor, event.acq_date, event.acq_time], function(err) {
-          if (!err && this.changes > 0) {
-            insertedCount++;
-          }
-        });
       }
-
-      stmt.finalize();
-      db.run('COMMIT', (err) => {
-        if (err) {
-          log(`Failed to commit database transaction: ${err.message}`, 'error');
-          return reject(err);
-        }
-        resolve(insertedCount);
-      });
     });
-  });
+
+    await persistNormalizedBatch({
+      events: normalizedEvents,
+      observations: normalizedEvents,
+    });
+    return insertedCount;
+  })();
 }
 
 /**
  * Main fetch cycle for thermal events
  */
 async function fetchAndIngest() {
-  const mapKey = process.env.FIRMS_MAP_KEY;
-  
-  if (!mapKey) {
-    log('FIRMS_MAP_KEY is not defined in environment variables. Falling back to Mock Data Ingestion.', 'warning');
-    const mockEvents = generateMockEvents();
-    const inserted = await saveEventsToDb(mockEvents);
-    log(`Mock Ingestion complete: successfully saved ${inserted} new thermal events.`, 'info');
-    return {
-      degraded: true,
-      detail: 'FIRMS_MAP_KEY is not configured; mock data was ingested'
-    };
+  if (!config.firmsMapKey) {
+    const error = 'FIRMS_MAP_KEY is not configured';
+    log(`${error}; no thermal events were ingested.`, 'warning');
+    for (const [index, adapter] of sourceAdapters.entries()) {
+      adapter.setStatus('unavailable', error);
+      await setSourceStatus({
+        ...adapter.getStatus(),
+        provider: `NASA FIRMS ${SOURCES[index]}`,
+      });
+    }
+    return { degraded: true, detail: `${error}; no data was ingested` };
   }
 
   log(`Starting NASA FIRMS API sync cycle for Middle East (${BOUNDING_BOX})...`, 'info');
   let totalDetections = 0;
   let totalSaved = 0;
   let successfulSources = 0;
-  let usedMockFallback = false;
   const sourceErrors = [];
 
-  for (const source of SOURCES) {
+  for (const [index, adapter] of sourceAdapters.entries()) {
+    const source = SOURCES[index];
     try {
-      const url = `https://firms.modaps.eosdis.nasa.gov/api/area/csv/${mapKey}/${source}/${BOUNDING_BOX}/${DAY_RANGE}`;
       log(`Fetching data for source ${source}...`, 'info');
-      
-      const response = await fetch(url);
-      if (!response.ok) {
-        throw new Error(`NASA FIRMS API returned HTTP status ${response.status}`);
-      }
-
-      const csvText = await response.text();
-      // NASA FIRMS API sometimes returns messages like "Bad Map Key" or "No data available" directly as plain text.
-      // Let's check for those issues.
-      if (csvText.includes('invalid') || csvText.includes('invalid map key') || csvText.includes('Unauthorized')) {
-        throw new Error(`Invalid MAP_KEY or unauthorized response from NASA FIRMS API: ${csvText.trim()}`);
-      }
-      
-      if (csvText.includes('No data available')) {
-        log(`No data available from source ${source} for the selected area.`, 'info');
-        successfulSources++;
-        continue;
-      }
-
-      const rawEvents = parseCSV(csvText);
+      const rawEvents = await adapter.fetch();
       log(`Source ${source} returned ${rawEvents.length} raw detections.`, 'info');
       
       // Filter out low confidence detections
       const filteredEvents = rawEvents.filter(event => {
         const low = isLowConfidence(event.confidence);
-        return !low;
+        return !low && acquisitionTimestamp(event) !== null;
       });
 
       totalDetections += filteredEvents.length;
-      const savedCount = await saveEventsToDb(filteredEvents);
+      const savedCount = await saveEventsToDb(filteredEvents, source);
       totalSaved += savedCount;
       successfulSources++;
       
       log(`Source ${source}: Ingested ${savedCount} new alerts (filtered out ${rawEvents.length - filteredEvents.length} low-confidence detections).`, 'info');
 
     } catch (err) {
+      adapter.setStatus('degraded', err);
       log(`Error fetching/ingesting FIRMS source ${source}: ${err.message}`, 'error');
       sourceErrors.push(`${source}: ${err.message}`);
-      // If we encounter a key authentication failure, let's fall back to mock data
-      if (err.message.includes('Invalid MAP_KEY') || err.message.includes('unauthorized') || err.message.includes('401') || err.message.includes('403')) {
-        log('Key validation failure detected. Performing mock data fallback...', 'warning');
-        const mockEvents = generateMockEvents();
-        const inserted = await saveEventsToDb(mockEvents);
-        log(`Mock Ingestion complete: successfully saved ${inserted} new thermal events.`, 'info');
-        usedMockFallback = true;
-        break; // Stop querying other sources to avoid duplicate warnings
+      if (/invalid MAP_KEY|unauthorized|401|403/i.test(err.message)) {
+        break;
       }
+    } finally {
+      const status = adapter.getStatus();
+      await setSourceStatus({
+        ...status,
+        provider: `NASA FIRMS ${source}`,
+      });
     }
   }
 
   log(`NASA FIRMS sync complete. Total active/nominal detections parsed: ${totalDetections}. Total newly saved: ${totalSaved}.`, 'info');
-  if (successfulSources === 0 && !usedMockFallback) {
+  if (successfulSources === 0) {
     throw new Error(`All NASA FIRMS sources failed: ${sourceErrors.join('; ') || 'no source returned data'}`);
   }
-  if (usedMockFallback || sourceErrors.length > 0) {
+  if (sourceErrors.length > 0) {
     return {
       degraded: true,
-      detail: usedMockFallback
-        ? 'NASA FIRMS authentication failed; mock data was ingested'
-        : `${sourceErrors.length} NASA FIRMS source(s) failed`
+      detail: `${sourceErrors.length} NASA FIRMS source(s) failed`
     };
   }
   return { degraded: false, detail: `Live data received from ${successfulSources} NASA FIRMS source(s)` };
@@ -325,22 +325,27 @@ function start() {
     intervalMs: SYNC_INTERVAL_MS
   });
 
+  syncTimer = setInterval(() => {
+    runJob('firms-ingestion', fetchAndIngest).catch((error) => {
+      log(`Scheduled FIRMS ingestion failed: ${error.message}`, 'error');
+    });
+  }, SYNC_INTERVAL_MS);
+  if (syncTimer.unref) syncTimer.unref();
   runJob('firms-ingestion', async () => {
     await initSchema();
     return fetchAndIngest();
   })
-    .then(() => {
-      if (syncTimer) return;
-      syncTimer = setInterval(() => {
-        runJob('firms-ingestion', fetchAndIngest).catch(() => {});
-      }, SYNC_INTERVAL_MS);
-    })
     .catch((err) => {
       log(`Failed to start FIRMS service: ${err.message}`, 'error');
     })
     .finally(() => {
       starting = false;
     });
+}
+
+function stop() {
+    clearInterval(syncTimer);
+    syncTimer = null;
 }
 
 /**
@@ -361,6 +366,8 @@ function getThermalEvents(limit = 100) {
 
 module.exports = {
   start,
+  stop,
   fetchAndIngest,
-  getThermalEvents
+  getThermalEvents,
+  sourceAdapters,
 };

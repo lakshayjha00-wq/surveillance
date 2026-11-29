@@ -40,10 +40,21 @@ class CrisisZoneAnalyzer {
     this._getFlights = getFlights;
     this._intervalMs = intervalMs;
     this._timer = null;
+    this._startPromise = null;
     this._zones = getCrisisZones();
   }
 
-  async start() {
+  start() {
+    if (this._startPromise) return this._startPromise;
+    this._startPromise = this._start();
+    this._startPromise.catch(() => {
+      this._startPromise = null;
+    });
+    return this._startPromise;
+  }
+
+  async _start() {
+    if (this._timer) return;
     await initTelemetrySchema();
     registerJob('crisis-zone-analysis', {
       name: 'Crisis-zone threat analysis',
@@ -70,6 +81,7 @@ class CrisisZoneAnalyzer {
       clearInterval(this._timer);
       this._timer = null;
     }
+    this._startPromise = null;
     console.log(`${LOG} Evaluation loop stopped.`);
   }
 
@@ -111,7 +123,7 @@ class CrisisZoneAnalyzer {
     let tleRows;
     try {
       tleRows = await queryDb(
-        'SELECT norad_id, name, tle1, tle2, type FROM satellites'
+        'SELECT norad_id, name, tle1, tle2, type, epoch_at FROM satellites'
       );
     } catch (err) {
       console.error(`${LOG} TLE read failed: ${err.message}`);
