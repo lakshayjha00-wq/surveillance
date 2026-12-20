@@ -10,6 +10,7 @@ const { registerJob, runJob } = require('./lib/job-monitor');
 const { config } = require('./src/config/env');
 const { normalizeSourceRecord } = require('./src/core/source-registry');
 const { createSourceAdapter } = require('./src/core/source-adapter');
+const { parseRegions, getRegion } = require('./src/config/regions');
 
 const LOG_CATEGORY = 'FIRMS-SERVICE';
 const log = (msg, level = 'info') => {
@@ -17,8 +18,6 @@ const log = (msg, level = 'info') => {
   console.log(`[${timestamp}] [${LOG_CATEGORY}] [${level.toUpperCase()}] ${msg}`);
 };
 
-// Middle East Bounding Box: West (xmin): 24, South (ymin): 12, East (xmax): 64, North (ymax): 40
-const BOUNDING_BOX = '24,12,64,40';
 const DAY_RANGE = 1;
 
 const SOURCES = [
@@ -56,20 +55,30 @@ const sourceAdapters = SOURCES.map((source) => createSourceAdapter({
   id: `nasa-firms-${source.toLowerCase()}`,
   fetch: async () => {
     if (!config.firmsMapKey) throw new Error('FIRMS_MAP_KEY is not configured');
-    const url = `https://firms.modaps.eosdis.nasa.gov/api/area/csv/${config.firmsMapKey}/${source}/${BOUNDING_BOX}/${DAY_RANGE}`;
-    const response = await fetch(url);
-    if (!response.ok) {
-      const error = new Error(`NASA FIRMS returned HTTP ${response.status}`);
-      error.statusCode = response.status;
-      throw error;
+    const regions = parseRegions(config.firmsRegions);
+    const unique = new Map();
+    for (const regionKey of regions) {
+      const region = getRegion(regionKey);
+      if (!region || !region.providerSupported) continue;
+      const [west, south, east, north] = region.bbox;
+      const url = `https://firms.modaps.eosdis.nasa.gov/api/area/csv/${config.firmsMapKey}/${source}/${west},${south},${east},${north}/${DAY_RANGE}`;
+      const response = await fetch(url);
+      if (!response.ok) {
+        const error = new Error(`NASA FIRMS returned HTTP ${response.status}`);
+        error.statusCode = response.status;
+        throw error;
+      }
+      const csvText = await response.text();
+      if (/invalid|unauthorized/i.test(csvText)) {
+        throw new Error('NASA FIRMS rejected the configured credentials or request');
+      }
+      if (/no data available/i.test(csvText)) continue;
+      for (const record of parseCSV(csvText)) {
+        const key = [record.latitude, record.longitude, record.acq_date, record.acq_time, record.instrument].join('|');
+        unique.set(key, record);
+      }
     }
-
-    const csvText = await response.text();
-    if (/invalid|unauthorized|no data available/i.test(csvText)) {
-      if (/no data available/i.test(csvText)) return [];
-      throw new Error('NASA FIRMS rejected the configured credentials or request');
-    }
-    return parseCSV(csvText);
+    return Array.from(unique.values());
   },
   normalize: (record) => normalizeSourceRecord('firms', {
     ...record,
@@ -258,7 +267,8 @@ async function fetchAndIngest() {
     return { degraded: true, detail: `${error}; no data was ingested` };
   }
 
-  log(`Starting NASA FIRMS API sync cycle for Middle East (${BOUNDING_BOX})...`, 'info');
+  const configuredRegions = parseRegions(config.firmsRegions).join(', ');
+  log(`Starting NASA FIRMS API sync cycle for regions: ${configuredRegions || 'none configured'}...`, 'info');
   let totalDetections = 0;
   let totalSaved = 0;
   let successfulSources = 0;

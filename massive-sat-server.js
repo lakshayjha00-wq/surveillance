@@ -19,6 +19,7 @@ const dbPath = path.join(__dirname, 'satellites.db');
 
 let tleCache = [];
 let lastFetch = 0;
+let sourceStatus = 'NOT CONFIGURED';
 
 async function loadFromLocalDb() {
   console.log('[MASSIVE] Attempting to load satellites from local SQLite database (satellites.db)...');
@@ -84,6 +85,7 @@ async function fetchMassiveCatalog() {
     
     tleCache = satellites;
     lastFetch = Date.now();
+    sourceStatus = 'SOURCE AVAILABLE';
     console.log(`[MASSIVE] Success! Ingested ${satellites.length} live satellites.`);
   } catch (err) {
     console.error('[MASSIVE] Failed to fetch catalog:', err.message);
@@ -91,7 +93,10 @@ async function fetchMassiveCatalog() {
     if (localSats.length > 0) {
       tleCache = localSats;
       lastFetch = Date.now();
+      sourceStatus = 'STALE DATA';
       console.log(`[MASSIVE] Fallback success! Loaded ${localSats.length} satellites from local database.`);
+    } else {
+      sourceStatus = 'SOURCE UNAVAILABLE';
     }
   }
 }
@@ -102,7 +107,11 @@ app.get('/api/massive-tle', async (req, res) => {
   if (!tleCache.length || Date.now() - lastFetch > 12 * 60 * 60 * 1000) {
     await fetchMassiveCatalog();
   }
-  res.json({ count: tleCache.length, satellites: tleCache });
+  res.json({
+    count: tleCache.length,
+    satellites: tleCache,
+    sourceStatus: tleCache.length ? (Date.now() - lastFetch > 12 * 60 * 60 * 1000 ? 'STALE DATA' : 'SOURCE AVAILABLE') : sourceStatus,
+  });
 });
 
 // Explicit route for the new standalone UI

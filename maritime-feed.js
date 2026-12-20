@@ -7,6 +7,7 @@ const { config } = require('./src/config/env');
 const { normalizeSourceRecord } = require('./src/core/source-registry');
 const { createSourceAdapter } = require('./src/core/source-adapter');
 const { createBatchQueue } = require('./src/core/batch-queue');
+const { LRUCache } = require('lru-cache');
 
 const AIS_WS_URL = 'wss://stream.aisstream.io/v0/stream';
 const STALE_MS = 20 * 60 * 1000;
@@ -34,10 +35,6 @@ function classifyMilitary(meta, staticData) {
 function upsertVessel(map, vessel) {
   if (vessel.lat == null || vessel.lon == null) return;
   map.set(vessel.id, vessel);
-  if (map.size > MAX_VESSELS) {
-    const oldest = [...map.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt)[0];
-    if (oldest) map.delete(oldest[0]);
-  }
 }
 
 function parseAisMessage(raw, log) {
@@ -104,7 +101,7 @@ function createMaritimeFeed({
   apiKey = config.aisStreamApiKey,
   observationStore = null,
 } = {}) {
-  const vessels = new Map();
+  const vessels = new LRUCache({ max: MAX_VESSELS });
   const staticByMmsi = new Map();
 
   let state = {
