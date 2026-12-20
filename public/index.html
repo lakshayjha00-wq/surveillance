@@ -94,6 +94,7 @@
       </div>
     </div>
     <div class="top-right">
+      <a class="workspace-link" href="/investigate.html">Investigate</a>
       <div class="coord-display" id="coordDisplay">
         <span id="coordLat">—</span> · <span id="coordLon">—</span> · <span id="coordAlt">—</span>
       </div>
@@ -312,6 +313,7 @@
         <button type="button" class="intel-tab" data-tab="tactical" role="tab">Tactical</button>
         <button type="button" class="intel-tab" data-tab="thermal" role="tab">Thermal</button>
         <button type="button" class="intel-tab" data-tab="earthquakes" role="tab">Quakes</button>
+        <button type="button" class="intel-tab" data-tab="forecast" role="tab">Forecast</button>
         <button type="button" class="intel-tab" data-tab="weather" role="tab">Weather</button>
         <button type="button" class="intel-tab" data-tab="space-weather" role="tab">☀️ Space</button>
         <button type="button" class="intel-tab" data-tab="gdelt" role="tab">GDELT</button>
@@ -329,6 +331,7 @@
       <div id="intel-panel-tactical" class="intel-panel-pane" role="tabpanel"></div>
       <div id="intel-panel-thermal" class="intel-panel-pane" role="tabpanel"></div>
       <div id="intel-panel-earthquakes" class="intel-panel-pane" role="tabpanel"></div>
+      <div id="intel-panel-forecast" class="intel-panel-pane" role="tabpanel"></div>
       <div id="intel-panel-weather" class="intel-panel-pane" role="tabpanel"></div>
       <div id="intel-panel-space-weather" class="intel-panel-pane" role="tabpanel"></div>
       <div id="intel-panel-gdelt" class="intel-panel-pane" role="tabpanel"></div>
@@ -459,6 +462,17 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/satellite.js/5.0.0/satellite.min.js"></script>
   <script src="globe-3d.js?v=2"></script>
   <script src="app.js?v=12"></script>
+  <script src="modules/api-client.js"></script>
+  <script src="modules/dashboard-state.js"></script>
+  <script src="modules/layer-manager.js"></script>
+  <script src="modules/event-renderer.js"></script>
+  <script src="modules/event-inspector.js"></script>
+  <script src="modules/filter-manager.js"></script>
+  <script src="modules/global-search.js"></script>
+  <script src="modules/history-manager.js"></script>
+  <script src="modules/timeline-controller.js"></script>
+  <script src="modules/source-health.js"></script>
+  <script src="modules/forecast-panel.js"></script>
   <script src="intelligence-panel.js?v=2"></script>
   <script src="maritime-tracker.js?v=1"></script>
   <script src="satellite-tracker.js?v=3"></script>
