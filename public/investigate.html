@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Surveillance Investigations</title>
+  <link rel="stylesheet" href="/investigate.css">
+  <script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
+</head>
+<body>
+  <main class="workspace">
+    <header class="topbar">
+      <h1>SURVEILLANCE // INVESTIGATIONS</h1>
+      <a href="/">Global Dashboard</a>
+    </header>
+    <div class="layout">
+      <aside class="sidebar">
+        <button id="newInvestigation" class="primary" type="button">New Investigation</button>
+        <h3>Active Investigations</h3>
+        <div id="investigationList"></div>
+      </aside>
+      <section class="center">
+        <nav class="tabs" aria-label="Investigation workspace">
+          <button class="tab active" data-view="overview">Overview</button>
+          <button class="tab" data-view="evidence">Evidence</button>
+          <button class="tab" data-view="graph">Knowledge Graph</button>
+          <button class="tab" data-view="timeline">Timeline</button>
+          <button class="tab" data-view="claims">Claims</button>
+          <button class="tab" data-view="reports">Reports</button>
+        </nav>
+        <div id="workspaceView" class="view"></div>
+        <div class="timeline" id="workspaceTimeline">No investigation selected.</div>
+      </section>
+      <aside class="details" id="detailsPanel">
+        <h3>Selected Evidence</h3>
+        <div id="evidenceDetails">Select evidence or an investigation.</div>
+      </aside>
+    </div>
+  </main>
+  <script src="/investigate.js"></script>
+</body>
+</html>
